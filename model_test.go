@@ -73,6 +73,20 @@ func TestLoadShakespeare(t *testing.T) {
 	if c.VectorOf("the") != v {
 		t.Fatal("VectorOf mismatch")
 	}
+	found := map[string]bool{}
+	for _, id := range c.Common {
+		if id < 0 || id >= len(c.Vocab) {
+			t.Fatalf("common id %d", id)
+		}
+		found[c.Vocab[id]] = true
+	}
+	if !found["the"] || !found["and"] {
+		names := make([]string, len(c.Common))
+		for i, id := range c.Common {
+			names[i] = c.Vocab[id]
+		}
+		t.Fatalf("common words = %v", names)
+	}
 }
 
 func TestParameters(t *testing.T) {
@@ -129,6 +143,32 @@ func TestScoresAreRawDots(t *testing.T) {
 	}
 }
 
+func TestResidualKeepsWord(t *testing.T) {
+	m := NewModel(1)
+	clear(m.w1)
+	clear(m.w2)
+	clear(m.b1)
+	clear(m.b2)
+	for e := 0; e < Experts; e++ {
+		for d := 0; d < Width; d++ {
+			m.w1[(e*Hidden+d)*Width+d] = 1
+			m.b1[e*Hidden+d] = 8
+			m.w2[(e*Width+d)*Hidden+d] = 1
+			m.b2[e*Width+d] = -8
+		}
+	}
+	words := []string{"red", "cat"}
+	y := m.Predict(vectorsOf(words), expertsOf(words))
+	m.attend(vectorsOf(words))
+	word := wordVector("cat")
+	for d := 0; d < Width; d++ {
+		want := residualScale*word[d] + m.h[Width+d]
+		if math.Abs(float64(y[d]-want)) > 1e-4 {
+			t.Fatalf("dim %d got %v want %v", d, y[d], want)
+		}
+	}
+}
+
 func TestContextChangesAttention(t *testing.T) {
 	m := NewModel(1)
 	m.attend([][Width]float32{wordVector("red"), wordVector("cat")})
@@ -157,15 +197,29 @@ func TestContextHashSelectsExpert(t *testing.T) {
 	if same[0] != prefix[0] {
 		t.Fatal("earlier position changed when a later word was added")
 	}
+	other := make([]byte, 2)
+	fillExperts([]string{"blue", "cat"}, other)
+	if same[1] != other[1] {
+		t.Fatal("a word before the suffix changed the expert")
+	}
+	longL := make([]byte, 3)
+	longR := make([]byte, 3)
+	fillExperts([]string{"alpha", "red", "cat"}, longL)
+	fillExperts([]string{"omega", "red", "cat"}, longR)
+	if longL[1] != longR[1] || longL[2] != longR[2] {
+		t.Fatal("a word before the suffix changed a later expert")
+	}
 	var left, right []string
 	var el, er byte
 	for i := 0; i < 64; i++ {
-		left = []string{"red", "cat"}
-		right = []string{"blue", "cat"}
+		last := "cat"
+		otherLast := "sat"
 		if i > 0 {
-			left = []string{"red", string(rune('a' + i))}
-			right = []string{"blue", string(rune('a' + i))}
+			last = string(rune('a' + i))
+			otherLast = last + "x"
 		}
+		left = []string{"red", last}
+		right = []string{"red", otherLast}
 		bufL := make([]byte, len(left))
 		bufR := make([]byte, len(right))
 		fillExperts(left, bufL)
@@ -176,7 +230,7 @@ func TestContextHashSelectsExpert(t *testing.T) {
 		}
 	}
 	if el == er {
-		t.Fatal("earlier word did not change the expert")
+		t.Fatal("the most recent word did not change the expert")
 	}
 
 	m := NewModel(1)
@@ -249,6 +303,63 @@ func TestGradient(t *testing.T) {
 		t.Fatal("no active hidden unit far from the kink")
 	}
 	checkAt(t, m, vecs, expert, neg, m.w1, m.dw1, e*Hidden*Width+kActive*Width)
+
+	dIn := make([][Width]float32, len(expert))
+	dPos := make([][Width]float32, len(expert))
+	dNeg := make([][][Width]float32, len(neg))
+	for i := range neg {
+		dNeg[i] = make([][Width]float32, len(neg[i]))
+	}
+	full := func() float32 { return m.Loss(vecs, expert, neg) }
+	m.ZeroGrad()
+	m.forward(vecs, expert, neg, true, 1, false, dIn, dPos, dNeg)
+	checkCoord(t, full, vecs, 0, 0, dIn[0][0])
+	checkCoord(t, full, vecs, len(vecs)-1, 1, dPos[len(expert)-1][1])
+
+	last := func() float32 {
+		return m.forward(vecs, expert, neg, false, 1, true, nil, nil, nil)
+	}
+	m.ZeroGrad()
+	m.forward(vecs, expert, neg, true, 1, true, dIn, dPos, dNeg)
+	checkCoord(t, last, vecs, 0, 2, dIn[0][2])
+	checkCoord(t, last, vecs, len(vecs)-1, 0, dPos[len(expert)-1][0])
+	bIdx := e*Width + 3
+	analytic := m.db2[bIdx]
+	const eps = 1e-3
+	m.b2[bIdx] += eps
+	lp := last()
+	m.b2[bIdx] -= 2 * eps
+	lm := last()
+	m.b2[bIdx] += eps
+	numeric := (lp - lm) / (2 * eps)
+	diff := math.Abs(float64(analytic - numeric))
+	denom := math.Max(1e-4, math.Max(math.Abs(float64(analytic)), math.Abs(float64(numeric))))
+	if diff/denom > 0.05 {
+		t.Fatalf("last-position b2 analytic %v numeric %v", analytic, numeric)
+	}
+
+	before := vecs[len(vecs)-1]
+	tableVecs := append([][Width]float32(nil), vecs...)
+	table := NewWordTable(tableVecs)
+	var gss float32
+	for _, g := range dPos[len(expert)-1] {
+		gss += g * g
+	}
+	if gss == 0 {
+		t.Fatal("target gradient is zero")
+	}
+	table.Add(len(vecs)-1, dPos[len(expert)-1])
+	table.Update(1e-2)
+	if table.V[len(vecs)-1] == before {
+		t.Fatal("embedding did not move")
+	}
+	var ss float64
+	for _, x := range table.V[len(vecs)-1] {
+		ss += float64(x) * float64(x)
+	}
+	if math.Abs(ss-1) > 1e-5 {
+		t.Fatalf("updated norm^2 = %v", ss)
+	}
 }
 
 func checkAt(t *testing.T, m *Model, vecs [][Width]float32, expert []byte, neg [][][Width]float32, param, grad []float32, idx int) {
@@ -267,6 +378,22 @@ func checkAt(t *testing.T, m *Model, vecs [][Width]float32, expert []byte, neg [
 	denom := math.Max(1e-4, math.Max(math.Abs(float64(analytic)), math.Abs(float64(numeric))))
 	if diff/denom > 0.05 {
 		t.Fatalf("analytic %v numeric %v", analytic, numeric)
+	}
+}
+
+func checkCoord(t *testing.T, loss func() float32, vecs [][Width]float32, pos, dim int, analytic float32) {
+	t.Helper()
+	const eps = 1e-3
+	vecs[pos][dim] += eps
+	lp := loss()
+	vecs[pos][dim] -= 2 * eps
+	lm := loss()
+	vecs[pos][dim] += eps
+	numeric := (lp - lm) / (2 * eps)
+	diff := math.Abs(float64(analytic - numeric))
+	denom := math.Max(1e-4, math.Max(math.Abs(float64(analytic)), math.Abs(float64(numeric))))
+	if diff/denom > 0.05 {
+		t.Fatalf("pos %d dim %d analytic %v numeric %v", pos, dim, analytic, numeric)
 	}
 }
 
@@ -295,14 +422,17 @@ func TestOverfitContext(t *testing.T) {
 	}
 	v1, f1, n1 := win("red", "cat", "sat")
 	v2, f2, n2 := win("blue", "cat", "ran")
+	if f1[len(f1)-1] != f2[len(f2)-1] {
+		t.Fatal("contexts that end on the same word landed on different experts")
+	}
 
 	const steps = 200
 	lr := float32(0.05)
 	var first, last float32
 	for step := 0; step < steps; step++ {
 		m.ZeroGrad()
-		loss := m.Accumulate(v1, f1, n1, 0.5)
-		loss += m.Accumulate(v2, f2, n2, 0.5)
+		loss := m.AccumulateEmbed(v1, f1, n1, 0.5, true, nil, nil, nil)
+		loss += m.AccumulateEmbed(v2, f2, n2, 0.5, true, nil, nil, nil)
 		loss /= 2
 		if step == 0 {
 			first = loss
@@ -313,10 +443,10 @@ func TestOverfitContext(t *testing.T) {
 	if last > first*0.25 {
 		t.Fatalf("loss did not fall enough: start %v end %v", first, last)
 	}
-	if got := nearestWord(words, m.Predict(v1[:2], f1)); got != "sat" {
+	if got := nearestWord(words, m.Predict(v1[:len(v1)-1], f1)); got != "sat" {
 		t.Fatalf("red cat -> %s, want sat", got)
 	}
-	if got := nearestWord(words, m.Predict(v2[:2], f2)); got != "ran" {
+	if got := nearestWord(words, m.Predict(v2[:len(v2)-1], f2)); got != "ran" {
 		t.Fatalf("blue cat -> %s, want ran", got)
 	}
 }
@@ -343,17 +473,18 @@ func rowSum(m *Model, i int) float32 {
 	return s
 }
 
-func TestSpansCoverEveryTarget(t *testing.T) {
+func TestTargetsUseFullContext(t *testing.T) {
 	for _, n := range []int{2, 3, 32, 33, 34, 100, 1000} {
 		for _, context := range []int{1, 2, 31, 32, 64} {
 			seen := make([]int, n)
-			eachSpan(n, context, func(start, end int) {
+			eachTarget(n, context, func(start, end int) {
 				if start < 0 || end > n || end-start < 2 || end-start > context+1 {
 					t.Fatalf("n=%d context=%d bad span %d:%d", n, context, start, end)
 				}
-				for i := start + 1; i < end; i++ {
-					seen[i]++
+				if end-1 >= context && end-start != context+1 {
+					t.Fatalf("n=%d context=%d target %d span %d:%d", n, context, end-1, start, end)
 				}
+				seen[end-1]++
 			})
 			if seen[0] != 0 {
 				t.Fatalf("n=%d context=%d trained a word with no predecessor", n, context)
@@ -371,11 +502,87 @@ func TestSampleNegativesAvoidsTarget(t *testing.T) {
 	vecs := [][Width]float32{wordVector("a"), wordVector("b"), wordVector("c")}
 	rng := rand.New(rand.NewSource(1))
 	dst := make([][Width]float32, 20)
-	fillNeg(rng, vecs, 1, dst)
+	fillNeg(rng, vecs, 1, nil, dst, nil)
 	ban := vecs[1]
 	for i := range dst {
 		if dst[i] == ban {
 			t.Fatal("sampled the positive vector")
 		}
+	}
+}
+
+func TestFrequentNegatives(t *testing.T) {
+	vecs := [][Width]float32{wordVector("the"), wordVector("and"), wordVector("cat"), wordVector("sat")}
+	rng := rand.New(rand.NewSource(1))
+	dst := make([][Width]float32, 4)
+	fillNeg(rng, vecs, 3, []int{0, 1, 2}, dst, nil)
+	if dst[0] != vecs[0] || dst[1] != vecs[1] {
+		t.Fatal("frequent negatives were not placed first")
+	}
+	for _, v := range dst {
+		if v == vecs[3] {
+			t.Fatal("sampled the target")
+		}
+	}
+	fillNeg(rng, vecs, 0, []int{0, 1}, dst, nil)
+	if dst[0] != vecs[1] {
+		t.Fatal("banned frequent word was used")
+	}
+	for _, v := range dst {
+		if v == vecs[0] {
+			t.Fatal("sampled the target")
+		}
+	}
+}
+
+func TestSample(t *testing.T) {
+	var a, b, c [Width]float32
+	a[0] = 1
+	b[0] = 0.5
+	b[1] = float32(math.Sqrt(0.75))
+	c[2] = 1
+	corp := &Corpus{
+		Vocab:  []string{"a", "b", "c"},
+		Vector: [][Width]float32{a, b, c},
+	}
+	if got := corp.Sample(a, rand.New(rand.NewSource(1)), 2, 0); got != "a" {
+		t.Fatalf("greedy got %s", got)
+	}
+	rng := rand.New(rand.NewSource(1))
+	seen := map[string]int{}
+	for range 80 {
+		seen[corp.Sample(a, rng, 2, 1)]++
+	}
+	if seen["c"] != 0 {
+		t.Fatal("sampled outside the top two")
+	}
+	if seen["a"] == 0 || seen["b"] == 0 {
+		t.Fatalf("samples stayed on one word: %v", seen)
+	}
+}
+
+func TestWordTableStaysOnSphere(t *testing.T) {
+	init := [][Width]float32{wordVector("the"), wordVector("and")}
+	v := append([][Width]float32(nil), init...)
+	w := NewWordTable(v)
+	if w.Parameters() != 2*Width {
+		t.Fatalf("parameters %d", w.Parameters())
+	}
+	var g [Width]float32
+	g[0] = 1
+	w.Add(0, g)
+	w.Update(0.1)
+	var ss float64
+	for _, x := range w.V[0] {
+		ss += float64(x) * float64(x)
+	}
+	if math.Abs(ss-1) > 1e-5 {
+		t.Fatalf("norm^2 %v", ss)
+	}
+	if w.V[0] == init[0] {
+		t.Fatal("vector did not move")
+	}
+	if w.V[1] != init[1] {
+		t.Fatal("untouched vector changed")
 	}
 }

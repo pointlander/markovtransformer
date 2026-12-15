@@ -15,25 +15,33 @@ const (
 	Width = 64
 	// Hidden is the feed-forward width, four times Width as in the transformer.
 	Hidden = 4 * Width
-	// Experts is the number of feed-forward weight sets. A hash of the
-	// causal context picks one of them.
+	// Experts is the number of feed-forward weight sets. A hash of the most
+	// recent word picks one of them.
 	Experts = 256
 	// Tau scales dot products in the next-vector loss.
 	Tau = 0.1
+	// suffixWords is the number of recent words in the expert hash.
+	suffixWords = 1
 )
 
 // peScale puts sinusoidal positions on a similar scale to a unit word vector.
 // A raw sinusoid has norm sqrt(Width/2); this factor brings that norm near 1.
 var peScale = float32(math.Sqrt(2 / float64(Width)))
 
+// residualScale weights the current word added to the attention mixture.
+// Attention already puts most of its mass on that word, so the added copy is
+// a quarter of the vector. TestOverfitContext checks that earlier tokens stay
+// visible at this scale.
+const residualScale float32 = 0.25
+
 // Model is one transformer block.
 //
-//	H = causalSelfAttention(X)          // Q = K = V = word vector + position
-//	Y = FFN[hash(context so far)](H)    // 256 feed-forward sets
+//	H = residualScale*word + causalSelfAttention(X) // Q = K = V = word + position
+//	Y = FFN[hash(most recent word)](H)              // 256 feed-forward sets
 //
-// There are no query, key, or value projection matrices. The feed-forward
-// set is a hash of the words in the causal context. Y is trained to point
-// at the next word's vector.
+// There are no query, key, or value projection matrices. Y is trained to
+// point at the next word's vector. The caller trains the word vectors and
+// projects them back onto the unit sphere.
 type Model struct {
 	w1, b1, w2, b2     []float32
 	dw1, db1, dw2, db2 []float32
@@ -46,6 +54,8 @@ type Model struct {
 	// Forward workspace. T is the context length the buffers were built for.
 	T            int
 	x, h, attn   []float32
+	ds, dx       []float32
+	state        []float32
 	z, y, dy, dr []float32
 	logits       []float32
 }
@@ -57,27 +67,28 @@ func NewModel(seed int64) *Model {
 	nb1 := Experts * Hidden
 	nb2 := Experts * Width
 	m := &Model{
-		w1:   make([]float32, n1),
-		b1:   make([]float32, nb1),
-		w2:   make([]float32, n2),
-		b2:   make([]float32, nb2),
-		dw1:  make([]float32, n1),
-		db1:  make([]float32, nb1),
-		dw2:  make([]float32, n2),
-		db2:  make([]float32, nb2),
-		mw1:  make([]float32, n1),
-		mb1:  make([]float32, nb1),
-		mw2:  make([]float32, n2),
-		mb2:  make([]float32, nb2),
-		vw1:  make([]float32, n1),
-		vb1:  make([]float32, nb1),
-		vw2:  make([]float32, n2),
-		vb2:  make([]float32, nb2),
-		used: make([]int, 0, Experts),
-		z:    make([]float32, Hidden),
-		y:    make([]float32, Width),
-		dy:   make([]float32, Width),
-		dr:   make([]float32, Hidden),
+		w1:    make([]float32, n1),
+		b1:    make([]float32, nb1),
+		w2:    make([]float32, n2),
+		b2:    make([]float32, nb2),
+		dw1:   make([]float32, n1),
+		db1:   make([]float32, nb1),
+		dw2:   make([]float32, n2),
+		db2:   make([]float32, nb2),
+		mw1:   make([]float32, n1),
+		mb1:   make([]float32, nb1),
+		mw2:   make([]float32, n2),
+		mb2:   make([]float32, nb2),
+		vw1:   make([]float32, n1),
+		vb1:   make([]float32, nb1),
+		vw2:   make([]float32, n2),
+		vb2:   make([]float32, nb2),
+		used:  make([]int, 0, Experts),
+		state: make([]float32, Width),
+		z:     make([]float32, Hidden),
+		y:     make([]float32, Width),
+		dy:    make([]float32, Width),
+		dr:    make([]float32, Hidden),
 	}
 	rng := rand.New(rand.NewSource(seed))
 	s1 := float32(math.Sqrt(2 / float64(Width)))
@@ -106,7 +117,8 @@ func (m *Model) Predict(vectors [][Width]float32, expert []byte) [Width]float32 
 	m.attend(vectors)
 	var y [Width]float32
 	e := int(expert[t-1])
-	m.ffn(e, m.h[(t-1)*Width:t*Width], m.z, y[:])
+	m.mix(vectors[t-1], m.h[(t-1)*Width:t*Width])
+	m.ffn(e, m.state, m.z, y[:])
 	return y
 }
 
@@ -115,14 +127,22 @@ func (m *Model) Predict(vectors [][Width]float32, expert []byte) [Width]float32 
 // neg[t] holds negative word vectors for that position.
 // expert[t] selects the feed-forward set at position t.
 func (m *Model) Loss(vectors [][Width]float32, expert []byte, neg [][][Width]float32) float32 {
-	return m.forward(vectors, expert, neg, false, 1)
+	return m.forward(vectors, expert, neg, false, 1, false, nil, nil, nil)
 }
 
 // Accumulate adds the mean window gradient into the parameter gradients.
 // gradScale should be 1/batch when several windows are averaged.
 // The returned loss is the unscaled mean negative log likelihood.
 func (m *Model) Accumulate(vectors [][Width]float32, expert []byte, neg [][][Width]float32, gradScale float32) float32 {
-	return m.forward(vectors, expert, neg, true, gradScale)
+	return m.forward(vectors, expert, neg, true, gradScale, false, nil, nil, nil)
+}
+
+// AccumulateEmbed is Accumulate with two switches. lastOnly scores only the
+// final position, so a sliding window can train each target once from the
+// full context. Non-nil buffers receive gradients for the input word vectors,
+// the target vectors, and the negative vectors.
+func (m *Model) AccumulateEmbed(vectors [][Width]float32, expert []byte, neg [][][Width]float32, gradScale float32, lastOnly bool, dIn, dPos [][Width]float32, dNeg [][][Width]float32) float32 {
+	return m.forward(vectors, expert, neg, true, gradScale, lastOnly, dIn, dPos, dNeg)
 }
 
 // ZeroGrad clears gradients of experts that were used since the last call.
@@ -157,8 +177,28 @@ func scaleSlice(g []float32, s float32) {
 	}
 }
 
+// GradSS is the sum of squares of the expert gradients accumulated since ZeroGrad.
+func (m *Model) GradSS() float64 {
+	var ss float64
+	n1 := Hidden * Width
+	n2 := Width * Hidden
+	add := func(g []float32) {
+		for _, v := range g {
+			ss += float64(v) * float64(v)
+		}
+	}
+	for _, e := range m.used {
+		add(m.dw1[e*n1 : (e+1)*n1])
+		add(m.db1[e*Hidden : (e+1)*Hidden])
+		add(m.dw2[e*n2 : (e+1)*n2])
+		add(m.db2[e*Width : (e+1)*Width])
+	}
+	return ss
+}
+
 // Update applies Adam to the experts that received gradient.
-// maxNorm <= 0 disables gradient clipping.
+// maxNorm <= 0 disables gradient clipping. Clipping here covers expert
+// gradients only; the training loop clips experts and word vectors together.
 func (m *Model) Update(lr, maxNorm float32) {
 	if maxNorm > 0 {
 		m.clip(maxNorm)
@@ -175,31 +215,79 @@ func (m *Model) Update(lr, maxNorm float32) {
 	}
 }
 
-func (m *Model) forward(vectors [][Width]float32, expert []byte, neg [][][Width]float32, backward bool, gradScale float32) float32 {
+func (m *Model) forward(vectors [][Width]float32, expert []byte, neg [][][Width]float32, backward bool, gradScale float32, lastOnly bool, dIn, dPos [][Width]float32, dNeg [][][Width]float32) float32 {
 	t := len(vectors) - 1
 	if t < 1 || len(expert) < t || len(neg) != t {
 		panic("bad window")
 	}
+	scored := t
+	startI := 0
+	if lastOnly {
+		scored = 1
+		startI = t - 1
+	}
 	m.attend(vectors[:t])
-	scale := gradScale / float32(t)
+	scale := float32(1)
+	if backward {
+		scale = gradScale / float32(scored)
+	}
+	if backward && dIn != nil {
+		if len(dIn) < t || m.ds == nil || len(m.ds) < t*Width {
+			panic("dIn is short")
+		}
+		clear(m.ds[:t*Width])
+		for i := 0; i < t; i++ {
+			dIn[i] = [Width]float32{}
+		}
+	}
+	if backward && dPos != nil {
+		if len(dPos) < t || dNeg == nil || len(dNeg) < t {
+			panic("embedding grad is short")
+		}
+		for i := startI; i < t; i++ {
+			if len(dNeg[i]) < len(neg[i]) {
+				panic("dNeg is short")
+			}
+			dPos[i] = [Width]float32{}
+			for j := range dNeg[i] {
+				dNeg[i][j] = [Width]float32{}
+			}
+		}
+	}
 	var loss float32
-	for i := 0; i < t; i++ {
+	for i := startI; i < t; i++ {
 		e := int(expert[i])
 		if e < 0 || e >= Experts {
 			panic("expert out of range")
 		}
 		h := m.h[i*Width : (i+1)*Width]
-		m.ffn(e, h, m.z, m.y)
-		loss += m.vectorLoss(m.y, vectors[i+1], neg[i])
+		m.mix(vectors[i], h)
+		m.ffn(e, m.state, m.z, m.y)
+		var dPosRow *[Width]float32
+		var dNegRow [][Width]float32
+		if dPos != nil {
+			dPosRow = &dPos[i]
+			dNegRow = dNeg[i]
+		}
+		loss += m.vectorLoss(m.y, vectors[i+1], neg[i], scale, dPosRow, dNegRow)
 		if backward {
-			for d := 0; d < Width; d++ {
-				m.dy[d] *= scale
+			var dh []float32
+			if dIn != nil {
+				dh = m.ds[i*Width : (i+1)*Width]
 			}
 			m.note(e)
-			m.ffnBackward(e, h, m.z)
+			m.ffnBackward(e, m.state, m.z, dh)
+			if dIn != nil {
+				for d := 0; d < Width; d++ {
+					dIn[i][d] += residualScale * dh[d]
+				}
+			}
 		}
 	}
-	return loss / float32(t)
+	if backward && dIn != nil {
+		m.attendBackward(dIn)
+	}
+	return loss / float32(scored)
 }
 
 func (m *Model) attend(vectors [][Width]float32) {
@@ -209,6 +297,8 @@ func (m *Model) attend(vectors [][Width]float32) {
 		m.x = make([]float32, t*Width)
 		m.h = make([]float32, t*Width)
 		m.attn = make([]float32, t*t)
+		m.ds = make([]float32, t*Width)
+		m.dx = make([]float32, t*Width)
 	}
 	for i := 0; i < t; i++ {
 		encode(m.x[i*Width:(i+1)*Width], i, vectors[i])
@@ -250,12 +340,66 @@ func (m *Model) attend(vectors [][Width]float32) {
 	}
 }
 
+// attendBackward propagates dH stored in m.ds into dIn. encode adds a
+// constant position vector, so the word-vector gradient equals d(x).
+func (m *Model) attendBackward(dIn [][Width]float32) {
+	t := m.T
+	clear(m.dx)
+	for i := 0; i < t; i++ {
+		dHi := m.ds[i*Width : (i+1)*Width]
+		var mag float32
+		for k := 0; k < Width; k++ {
+			mag += dHi[k] * dHi[k]
+		}
+		if mag == 0 {
+			continue
+		}
+		hi := m.h[i*Width : (i+1)*Width]
+		var dhh float32
+		for k := 0; k < Width; k++ {
+			dhh += dHi[k] * hi[k]
+		}
+		row := m.attn[i*t : (i+1)*t]
+		xi := m.x[i*Width : (i+1)*Width]
+		for j := 0; j <= i; j++ {
+			a := row[j]
+			xj := m.x[j*Width : (j+1)*Width]
+			dxj := m.dx[j*Width : (j+1)*Width]
+			var dhx float32
+			for k := 0; k < Width; k++ {
+				dxj[k] += a * dHi[k]
+				dhx += dHi[k] * xj[k]
+			}
+			ds := a * (dhx - dhh)
+			dxi := m.dx[i*Width : (i+1)*Width]
+			// s_ij = dot(x_i, x_j). On the diagonal that is ||x_i||^2, and
+			// both terms are the same addend, which supplies the factor of two.
+			for k := 0; k < Width; k++ {
+				dxi[k] += ds * xj[k]
+				dxj[k] += ds * xi[k]
+			}
+		}
+	}
+	for i := 0; i < t; i++ {
+		src := m.dx[i*Width : (i+1)*Width]
+		for d := 0; d < Width; d++ {
+			dIn[i][d] += src[d]
+		}
+	}
+}
+
 func encode(dst []float32, pos int, src [Width]float32) {
 	for i := 0; i < Width; i += 2 {
 		denom := math.Pow(10000, float64(i)/float64(Width))
 		angle := float64(pos) / denom
 		dst[i] = src[i] + peScale*float32(math.Sin(angle))
 		dst[i+1] = src[i+1] + peScale*float32(math.Cos(angle))
+	}
+}
+
+func (m *Model) mix(word [Width]float32, h []float32) {
+	for d := 0; d < Width; d++ {
+		m.state[d] = residualScale*word[d] + h[d]
 	}
 }
 
@@ -284,7 +428,8 @@ func (m *Model) ffn(e int, h, z, y []float32) {
 	}
 }
 
-func (m *Model) ffnBackward(e int, h, z []float32) {
+func (m *Model) ffnBackward(e int, in, z, dh []float32) {
+	w1 := m.w1[e*Hidden*Width : (e+1)*Hidden*Width]
 	w2 := m.w2[e*Width*Hidden : (e+1)*Width*Hidden]
 	dw2 := m.dw2[e*Width*Hidden : (e+1)*Width*Hidden]
 	clear(m.dr)
@@ -309,9 +454,13 @@ func (m *Model) ffnBackward(e int, h, z []float32) {
 		}
 		g := m.dr[k]
 		m.db1[e*Hidden+k] += g
+		row := w1[k*Width : (k+1)*Width]
 		drow := dw1[k*Width : (k+1)*Width]
 		for d := 0; d < Width; d++ {
-			drow[d] += g * h[d]
+			drow[d] += g * in[d]
+			if dh != nil {
+				dh[d] += g * row[d]
+			}
 		}
 	}
 }
@@ -320,7 +469,9 @@ func (m *Model) ffnBackward(e int, h, z []float32) {
 // Squared error is the wrong target here: the conditional mean of unrelated
 // word vectors sits near the origin and does not name a word. The softmax
 // pushes y toward the observed next vector and away from the others.
-func (m *Model) vectorLoss(y []float32, pos [Width]float32, neg [][Width]float32) float32 {
+// scale multiplies the parameter gradient. dPos and dNeg, when set, receive
+// the same scaled gradient with respect to those class vectors.
+func (m *Model) vectorLoss(y []float32, pos [Width]float32, neg [][Width]float32, scale float32, dPos *[Width]float32, dNeg [][Width]float32) float32 {
 	n := 1 + len(neg)
 	if cap(m.logits) < n {
 		m.logits = make([]float32, n)
@@ -347,12 +498,24 @@ func (m *Model) vectorLoss(y []float32, pos [Width]float32, neg [][Width]float32
 	invTau := float32(1 / Tau)
 	p0 := logits[0] / sum
 	for d := 0; d < Width; d++ {
-		m.dy[d] = (p0 - 1) * pos[d] * invTau
+		m.dy[d] = (p0 - 1) * pos[d] * invTau * scale
 	}
 	for i := range neg {
-		c := logits[i+1] / sum * invTau
+		c := logits[i+1] / sum * invTau * scale
 		for d := 0; d < Width; d++ {
 			m.dy[d] += c * neg[i][d]
+		}
+	}
+	if dPos != nil {
+		c0 := (p0 - 1) * invTau * scale
+		for d := 0; d < Width; d++ {
+			dPos[d] += c0 * y[d]
+		}
+		for i := range neg {
+			c := logits[i+1] / sum * invTau * scale
+			for d := 0; d < Width; d++ {
+				dNeg[i][d] += c * y[d]
+			}
 		}
 	}
 	return loss
@@ -366,36 +529,24 @@ func (m *Model) note(e int) {
 }
 
 func (m *Model) clip(maxNorm float32) {
-	var ss float64
-	n1 := Hidden * Width
-	n2 := Width * Hidden
-	add := func(g []float32) {
-		for _, v := range g {
-			ss += float64(v) * float64(v)
-		}
-	}
-	for _, e := range m.used {
-		add(m.dw1[e*n1 : (e+1)*n1])
-		add(m.db1[e*Hidden : (e+1)*Hidden])
-		add(m.dw2[e*n2 : (e+1)*n2])
-		add(m.db2[e*Width : (e+1)*Width])
-	}
-	norm := math.Sqrt(ss)
-	if norm == 0 || norm <= float64(maxNorm) {
+	s := clipScale(maxNorm, m.GradSS())
+	if s == 1 {
 		return
 	}
-	scale := float32(float64(maxNorm) / norm)
-	scaleS := func(g []float32) {
-		for i := range g {
-			g[i] *= scale
-		}
+	m.ScaleGrad(s)
+}
+
+// clipScale is the factor that brings a gradient of squared norm ss down to maxNorm.
+// A non-positive maxNorm or a gradient already inside the ball returns 1.
+func clipScale(maxNorm float32, ss float64) float32 {
+	if maxNorm <= 0 || ss == 0 {
+		return 1
 	}
-	for _, e := range m.used {
-		scaleS(m.dw1[e*n1 : (e+1)*n1])
-		scaleS(m.db1[e*Hidden : (e+1)*Hidden])
-		scaleS(m.dw2[e*n2 : (e+1)*n2])
-		scaleS(m.db2[e*Width : (e+1)*Width])
+	norm := math.Sqrt(ss)
+	if norm <= float64(maxNorm) {
+		return 1
 	}
+	return float32(float64(maxNorm) / norm)
 }
 
 func adam(param, grad, mom, vel []float32, lr float32, t uint32) {
@@ -417,17 +568,31 @@ func adam(param, grad, mom, vel []float32, lr float32, t uint32) {
 }
 
 // fillExperts writes the feed-forward set for each position. The set at i is
-// a hash of words[:i+1], so the whole causal context chooses the weights and
-// an earlier word changes the choice. A zero byte separates words.
+// a hash of the most recent word, so contexts that end on the same word share
+// weights and an earlier word does not move the rest of the sentence.
 func fillExperts(words []string, dst []byte) {
 	if len(dst) < len(words) {
 		panic("expert buffer is short")
 	}
 	h := fnv.New64a()
 	var sep [1]byte
-	for i, w := range words {
-		_, _ = h.Write(sep[:])
-		_, _ = h.Write([]byte(w))
+	var tmp [128]byte
+	for i := range words {
+		h.Reset()
+		lo := i - suffixWords + 1
+		if lo < 0 {
+			lo = 0
+		}
+		for j := lo; j <= i; j++ {
+			_, _ = h.Write(sep[:])
+			w := words[j]
+			if len(w) <= len(tmp) {
+				n := copy(tmp[:], w)
+				_, _ = h.Write(tmp[:n])
+			} else {
+				_, _ = h.Write([]byte(w))
+			}
+		}
 		dst[i] = byte(h.Sum64() % uint64(Experts))
 	}
 }
